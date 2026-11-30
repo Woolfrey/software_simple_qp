@@ -34,7 +34,7 @@ int main(int argc, char *argv[])
     options.maximumIterations    = 10;                                                              // Terminates after this many iterations
     options.minimumStepSize      = 0.001;                                                           // Terminates if step size is smaller than this
     options.initialBarrierScalar = 100;                                                             // This is for the interior point method
-    options.barrierReductionRate = 0.005;                                                           // This is for the interior point method
+    options.barrierReductionRate = 0.001;                                                           // This is for the interior point method
 
     if      (methodName == "activeSet")     options.method = Solver::Options::Method::activeSet;
     else if (methodName == "interiorPoint") options.method = Solver::Options::Method::interiorPoint;
@@ -243,10 +243,12 @@ int main(int argc, char *argv[])
         }
     }
 
+    std::cout << "Solver terminated: " << status_to_string(result.status) << ".\n";
+
     std::cout << "\nThe error norm ||y - A*x|| is: " << (y - A*x).norm() << "\n\n"
               <<   "It took " << result.solutionTime * 1000 << " ms to solve (" << 1 / result.solutionTime << " Hz) "
-              <<   "in " << result.numberOfIterations << " iterations.\n"
-              <<   "Solver status: " << status_to_string(result.status) << ".\n";
+              <<   "in " << result.numberOfIterations << " iterations.\n";\
+             
 
     std::cout << "\n**********************************************************************\n"
               <<   "*                CONSTRAINED SYSTEMS (REDUNDANT CASE)                *\n"
@@ -262,9 +264,9 @@ int main(int argc, char *argv[])
     Eigen::VectorXf xTrue = Eigen::VectorXf::Random(n);
     y                     = A*xTrue;
 
-    Eigen::VectorXf xd = 5*Eigen::VectorXf::Random(n);
+    Eigen::VectorXf xd = 10*Eigen::VectorXf::Random(n);
 
-    Eigen::VectorXf x0 =  2*Eigen::VectorXf::Random(n);
+    Eigen::VectorXf x0 =  5*Eigen::VectorXf::Random(n);
 
     std::cout << "\nWe can even solve redundant systems subject to constraint:\n"
               << "\n      min 0.5*(xd - x)'*W*(xd - x)\n"
@@ -297,11 +299,14 @@ int main(int argc, char *argv[])
             return -1;
         }
     }
+    
+    std::cout << "\nSolver terminated: " << status_to_string(result.status) << ".\n";
 
     std::cout << "\nThe error norm is ||y - A*x|| is: " << (y - A*x).norm() << ".\n\n"
               <<   "It took " << result.solutionTime * 1000 << " ms to solve (" << 1.0 / result.solutionTime << " Hz) "
-              <<   "in " << result.numberOfIterations << " iterations.\n"
-              <<   "Solver status: " << status_to_string(result.status) << ".\n";
+              <<   "in " << result.numberOfIterations << " iterations.\n";
+              
+    if (not result.equalitySatisfied) std::cout << "\nEquality constraint was NOT satisfied.\n";
 
     return 0;
 }

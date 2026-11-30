@@ -65,6 +65,7 @@ class QPSolver
             double solutionTime             = 0.0;                                                  ///< How long it took to solve the problem (s)
             DataType finalStepSize          = 0.0;                                                  ///< Magnitude of the last step before the solver terminated
             Eigen::Vector<DataType,Eigen::Dynamic> solution;                                        ///< Result for the decision variable which minimises the objective function
+            bool equalitySatisfied          = true;
         };
 
         /**
@@ -747,74 +748,71 @@ QPSolver<DataType>::active_set(const Eigen::Matrix<DataType, Eigen::Dynamic, Eig
 {
     using Matrix = Eigen::Matrix<DataType, Eigen::Dynamic, Eigen::Dynamic>;
     using Vector = Eigen::Vector<DataType, Eigen::Dynamic>;
-
+ 
     constexpr DataType multiplierTolerance  = 1e-06;                                                // Accounts for floating point error in Lagrange multipliers
     constexpr DataType feasibilityTolerance = 1e-06;                                                // Allowable constraint violation at the start point
-
+    const DataType rankTolerance = std::sqrt(std::numeric_limits<DataType>::epsilon());             // Below this reciprocal condition, C * H^-1 * C^T is treated as singular
+ 
     Result result;                                                                                  // We want to return this
-
+ 
     const auto startTime = std::chrono::steady_clock::now();
-
+ 
     _primalLDLT.compute(H);                                                                         // Matrix decomposition
-
+ 
     if (_primalLDLT.info() != Eigen::Success or not _primalLDLT.isPositive())
     {
         throw std::runtime_error("[ERROR] [QP SOLVER] active_set(): "
                                  "Hessian matrix H could not be decomposed. "
                                  "Are you sure it's positive definite?");
     }
-
+ 
     const Eigen::Index n                      = x0.size();
     const Eigen::Index numEqualityConstraints = A.rows();
-
+ 
     const Vector invHf = _primalLDLT.solve(f);                                                      // H^-1 * f
-
-    // Ensure initial guess satisfies A * x0 = y
+ 
+    // Shift the start point x0 on to A * x = y
     Vector x = x0;
-
-    if (numEqualityConstraints > 0) x += A.transpose() * (A * A.transpose()).ldlt().solve(y - A * x); // Project on to the constraint A * x = y
-
+ 
+    if (numEqualityConstraints > 0)
+    {
+        const Matrix invHAt = _primalLDLT.solve(A.transpose());                                     // H^-1 * A^T
+ 
+        x += invHAt * (A * invHAt).ldlt().solve(y - A * x);                                         // Smallest H-weighted shift on to A * x = y
+    }
+ 
     // Flag the inequality constraints that are violated
     std::vector<Eigen::Index> activeSet;
     std::vector<Eigen::Index> inactiveSet;
-
+ 
     // Activate any violated constraints before beginning
     for (Eigen::Index i = 0; i < z.size(); ++i)
     {
         if (z(i) - B.row(i).dot(x) <= 0.0) activeSet.push_back(i);
         else                               inactiveSet.push_back(i);
     }
-
+ 
     const Eigen::Index numActiveConstraints = static_cast<Eigen::Index>(activeSet.size());
-
-    if (numEqualityConstraints + numActiveConstraints > n)
-    {
-        throw std::runtime_error("[ERROR] [QP SOLVER] active_set(): "
-                                 "Too many constraints at the start point; there were " + std::to_string(numEqualityConstraints) + " "
-                                 "equality and " + std::to_string(numActiveConstraints) + " active inequality constraints, but "
-                                 "the decision variable has only " + std::to_string(n) + " elements. "
-                                 "Try a different start point x0.");
-    }
-
-    // Shift the start point onto the equality AND violated inequality constraints simultaneously
+ 
+    // Shift the start point on to the violated inequality constraints.
+    // NOTE: Deliberately ignores A * x = y, as in interior_point(). If the task and the limits are
+    //       incompatible, this trades task accuracy for constraint satisfaction, and the steps preserve it.
     if (numActiveConstraints > 0)
     {
-        // C * x = d
-        Matrix C(numEqualityConstraints + numActiveConstraints, n);
-        Vector d(numEqualityConstraints + numActiveConstraints);
-
-        C.topRows(numEqualityConstraints) = A;
-        d.head(numEqualityConstraints)    = y;
-
+        Matrix Bsub(numActiveConstraints, n);
+        Vector zsub(numActiveConstraints);
+ 
         for (Eigen::Index j = 0; j < numActiveConstraints; ++j)
         {
-            C.row(numEqualityConstraints + j) = B.row(activeSet[j]);
-            d(numEqualityConstraints + j)     = z(activeSet[j]);
+            Bsub.row(j) = B.row(activeSet[j]);
+            zsub(j)     = z(activeSet[j]);
         }
-
-        x += C.transpose() * (C * C.transpose()).ldlt().solve(d - C * x);
+ 
+        x += Bsub.transpose() * (Bsub * Bsub.transpose()).ldlt().solve(zsub - Bsub * x);
+        
+        result.equalitySatisfied = false;
     }
-
+ 
     // Ensure initial guess is within bounds
     for (const Eigen::Index index : inactiveSet)
     {
@@ -825,35 +823,35 @@ QPSolver<DataType>::active_set(const Eigen::Matrix<DataType, Eigen::Dynamic, Eig
                                      + std::to_string(index) + " is violated. Try a different start point x0.");
         }
     }
-
+ 
     // Variables used in the loop, allocated once
     Matrix C;                                                                                       // Active constraint matrix
     Matrix invHCt;                                                                                  // H^-1 * C^T
     Vector invHg(n);                                                                                // H^-1 * gradient
     Vector dx(n);                                                                                   // Step
     Vector lambda;                                                                                  // Lagrange multipliers
-
+ 
     DataType stepSize = 0.0;
-
+ 
     result.status = Result::Status::maxIterationsReached;                                           // Overwritten if we terminate early
-
+ 
     // Run the active set method
     for (unsigned int i = 0; i < _maximumIterations; ++i)
     {
         result.numberOfIterations = i + 1;
-
+ 
         // Terminate early if we're taking too long
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count() > _maximumSolutionTime)
         {
             result.status = Result::Status::timeout;
             break;
         }
-
+ 
         const Eigen::Index numActiveNow   = static_cast<Eigen::Index>(activeSet.size());
         const Eigen::Index numConstraints = numEqualityConstraints + numActiveNow;                  // Equality + active inequality
-
+ 
         invHg = x + invHf;                                                                          // H^-1 * (H * x + f)
-
+ 
         if (numConstraints == 0)                                                                    // Unconstrained step
         {
             dx = -invHg;                                                                            // Newton step
@@ -864,36 +862,40 @@ QPSolver<DataType>::active_set(const Eigen::Matrix<DataType, Eigen::Dynamic, Eig
             // Construct the active constraint matrix
             C.resize(numConstraints, n);
             C.topRows(numEqualityConstraints) = A;
-
+ 
             for (Eigen::Index j = 0; j < numActiveNow; ++j)
             {
                 C.row(numEqualityConstraints + j) = B.row(activeSet[j]);                            // Transfer the active constraint in B to C
             }
-
+ 
             invHCt = _primalLDLT.solve(C.transpose());                                              // H^{-1} * C^T
-
+ 
             _dualLDLT.compute(C * invHCt);                                                          // C * H^-1 * C^T
-
-            if (_dualLDLT.info() != Eigen::Success)
+ 
+            if (numConstraints > n
+            or  _dualLDLT.info() != Eigen::Success
+            or  _dualLDLT.rcond() < rankTolerance)                                                  // Task and active limits leave no free direction
             {
-                throw std::runtime_error("[ERROR] [QP SOLVER] active_set(): "
-                                         "Could not decompose C * H^-1 * C^T. "
-                                         "Are the active constraints linearly dependent?");
+                dx.setZero();                                                                       // Stay put
+ 
+                lambda = C.transpose().completeOrthogonalDecomposition().solve(H * x + f);          // Minimum-norm multipliers, C^T * lambda = H * x + f
             }
-
-            lambda = _dualLDLT.solve(C * invHg);                                                    // Lagrange multipliers
-
-            dx = invHCt * lambda - invHg;                                                           // Constrained step
+            else
+            {
+                lambda = _dualLDLT.solve(C * invHg);                                                // Lagrange multipliers
+ 
+                dx = invHCt * lambda - invHg;                                                       // Constrained step
+            }
         }
-
+ 
         stepSize = dx.norm();
-
+ 
         if (stepSize <= _minimumStepSize)                                                           // At the minimum for the current active set
         {
             // KKT requires mu = -lambda >= 0, so release the constraint with the most POSITIVE lambda
             DataType largestMultiplier = multiplierTolerance;
             Eigen::Index releasePosition = -1;
-
+ 
             for (Eigen::Index j = 0; j < numActiveNow; ++j)
             {
                 if (lambda(numEqualityConstraints + j) > largestMultiplier)                         // Offset for the equality constraints
@@ -902,7 +904,7 @@ QPSolver<DataType>::active_set(const Eigen::Matrix<DataType, Eigen::Dynamic, Eig
                     releasePosition   = j;                                                          // Record its index
                 }
             }
-
+ 
             if (releasePosition > -1)
             {
                 inactiveSet.push_back(activeSet[releasePosition]);                                  // Add to inactive set
@@ -918,17 +920,17 @@ QPSolver<DataType>::active_set(const Eigen::Matrix<DataType, Eigen::Dynamic, Eig
         {
             DataType alpha = 1.0;                                                                   // Scalar for the step size
             Eigen::Index blockingPosition = -1;                                                     // Position in the inactive set
-
+ 
             for (std::size_t j = 0; j < inactiveSet.size(); ++j)
             {
                 const Eigen::Index index = inactiveSet[j];
-
+ 
                 const DataType addedDistance = B.row(index).dot(dx);                                // How much this step moves toward the constraint
-
+ 
                 if (addedDistance > 0.0)                                                            // Moving toward this inactive constraint
                 {
                     const DataType ratio = std::max<DataType>(0.0, (z(index) - B.row(index).dot(x)) / addedDistance); // % of distance toward constraint
-
+ 
                     if (ratio < alpha)
                     {
                         alpha            = ratio;                                                   // Record smallest distance toward constraint
@@ -936,9 +938,9 @@ QPSolver<DataType>::active_set(const Eigen::Matrix<DataType, Eigen::Dynamic, Eig
                     }
                 }
             }
-
+ 
             x += alpha * dx;                                                                        // Take a step toward the optimal solution
-
+ 
             if (blockingPosition > -1)                                                              // An inactive constraint blocked us, so activate it
             {
                 activeSet.push_back(inactiveSet[blockingPosition]);                                 // Add blocking constraint to active set
@@ -946,12 +948,12 @@ QPSolver<DataType>::active_set(const Eigen::Matrix<DataType, Eigen::Dynamic, Eig
             }
         }
     }
-
+ 
     // Fill in the results
     result.finalStepSize = stepSize;
     result.solution      = x;
     result.solutionTime  = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
-
+ 
     return result;
 }
 
@@ -996,17 +998,19 @@ QPSolver<DataType>::interior_point(const Eigen::Matrix<DataType, Eigen::Dynamic,
     std::vector<Vector<DataType, Dynamic>> b(numInequalityConstraints);                             // Row vectors of constraint matrix (transposed)
     std::vector<Matrix<DataType, Dynamic, Dynamic>> bbt(numInequalityConstraints);                  // Outer product of row vectors
 
-    // Start at the minimum of the objective subject to A * x = y
-    _primalLDLT.compute(H);                                                                         // We need this a couple of times
+    // Shift the start point x0 by solving:
+    // min_x ||x - x_0||^2 subject to Ax = y
+    
+    _primalLDLT.compute(H);                                                                         // H = L * D * L^T
 
-    Matrix<DataType, Dynamic, Dynamic> invHAT = _primalLDLT.solve(A.transpose());                   // We also need this a couple of times
+    Matrix<DataType, Dynamic, Dynamic> invHAT = _primalLDLT.solve(A.transpose());                   // H^-1 * A^T
 
-    _dualLDLT.compute(A * invHAT);
+    _dualLDLT.compute(A * invHAT);                                                                  // A * H^{-1} * A^T
 
     Matrix<DataType, Dynamic, Dynamic> nullA = Matrix<DataType, Dynamic, Dynamic>::Identity(dim, dim)
-                                             - invHAT * _dualLDLT.solve(A);
+                                             - invHAT * _dualLDLT.solve(A);                         // Null space projection of A such that A * N = 0.
 
-    Vector<DataType, Dynamic> x = invHAT * _dualLDLT.solve(y) - nullA * _primalLDLT.solve(f);
+    Vector<DataType, Dynamic> x = invHAT * _dualLDLT.solve(y) + nullA * x0;                         // Optimal solution
 
     // Do some pre-processing on inequality constraints
     std::vector<Index> violatedConstraints;                                                         // To keep track
@@ -1036,6 +1040,8 @@ QPSolver<DataType>::interior_point(const Eigen::Matrix<DataType, Eigen::Dynamic,
         }
 
         x += Bsub.transpose() * (Bsub * Bsub.transpose()).ldlt().solve(zsub - Bsub * x);
+        
+        result.equalitySatisfied = false;
     }
 
     result.status = Result::Status::maxIterationsReached;                                           // Overwritten if we terminate early

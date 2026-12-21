@@ -237,9 +237,11 @@ class QPSolver
               const Eigen::Vector<DataType, Eigen::Dynamic> &x0);
 
     private:
+    
+        Eigen::Vector<DataType, Eigen::Dynamic> _lastSolution;                                      ///< 
 
-        Eigen::LDLT<Eigen::Matrix<DataType, Eigen::Dynamic, Eigen::Dynamic>> _primalLDLT;            ///< Decomposition of the primal Hessian
-        Eigen::LDLT<Eigen::Matrix<DataType, Eigen::Dynamic, Eigen::Dynamic>> _dualLDLT;              ///< Decomposition of the dual Hessian, A * W^-1 * A^T
+        Eigen::LDLT<Eigen::Matrix<DataType, Eigen::Dynamic, Eigen::Dynamic>> _primalLDLT;           ///< Decomposition of the primal Hessian
+        Eigen::LDLT<Eigen::Matrix<DataType, Eigen::Dynamic, Eigen::Dynamic>> _dualLDLT;             ///< Decomposition of the dual Hessian, A * W^-1 * A^T
 
         // General (declared in the same order as the constructor's initialiser list)
         typename Options::Method _method;                                                           ///< Determines which algorithm is applied
